@@ -1,0 +1,41 @@
+name: Publish to npm
+
+# Runs on every push to main. Publishes only when package.json's version is
+# not on npm yet, so pushes without a version bump are no-ops.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC), no NPM_TOKEN needed
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing (OIDC) requires npm >= 11.5.1.
+      - name: Update npm
+        run: npm install -g npm@latest
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+
+      - name: Publish if version changed
+        run: |
+          local_version=$(node -p "require('./package.json').version")
+          published=$(npm view screenmarker version 2>/dev/null || echo none)
+          if [ "$local_version" = "$published" ]; then
+            echo "screenmarker@$local_version already on npm; nothing to publish."
+          else
+            npm publish --provenance --access public
+          fi

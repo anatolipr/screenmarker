@@ -52,7 +52,7 @@ Starts a local server and opens the app in your browser. Paste a screenshot (`Cm
 
 ## Let an LLM work on your document (js-bridge-mcp)
 
-screenmarker can expose the open document to an MCP client (Claude Code, Claude Desktop, …) through [js-bridge-mcp](../js-bridge-mcp):
+screenmarker can expose the open document to an MCP client (Claude Code, Claude Desktop, …) through [js-bridge-mcp](https://github.com/anatolipr/avo-mcp-tools/tree/main/packages/js-bridge-mcp):
 
 1. Start the bridge: `npx js-bridge-mcp`, and add `http://localhost:8766/mcp` to your MCP client.
 2. Click **⚪ MCP** in screenmarker's title bar (it turns 🟢). When screenmarker runs locally (`npx screenmarker`), or after you connected once, it connects on load by itself; the hosted site never contacts your machine until you click.

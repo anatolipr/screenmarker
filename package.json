@@ -5,8 +5,7 @@
   "description": "Paste a screenshot (or start from a blank slide), annotate it with arrows/boxes/rich text/pen/highlight, and copy the flattened image back to the clipboard.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/anatolipr/avo-mcp-tools.git",
-    "directory": "packages/screenmarker"
+    "url": "git+https://github.com/anatolipr/screenmarker.git"
   },
   "license": "MIT",
   "bin": {
@@ -44,5 +43,9 @@
     "tsx": "^4.19.0",
     "typescript": "^5.7.0",
     "vite": "^6.0.0"
+  },
+  "homepage": "https://github.com/anatolipr/screenmarker#readme",
+  "bugs": {
+    "url": "https://github.com/anatolipr/screenmarker/issues"
   }
 }
