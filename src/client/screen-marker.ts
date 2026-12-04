@@ -39,8 +39,10 @@ import { deleteDraft, draftTitle, listDrafts, type DraftSummary } from './persis
 import { baseName, canWrite, downloadFile, fileHandlesSupported, pickFileToOpen, pickFileToSave, sameFile, writeFile } from './localfile.js';
 import { screenMarkerStyles } from './styles.js';
 import {
+  cloudDocumentExists,
   cloudNameFromHash,
   createPresentationLink,
+  isSignedIn,
   listRecentDocuments,
   loadCloudDocument,
   loadPublicDocument,
@@ -50,7 +52,10 @@ import {
   publicToken,
   saveCloudDocument,
   setCloudNameInHash,
+  setCurrentCloudFile,
   showFilePicker,
+  showSaveAsDialog,
+  splitCloudName,
 } from './cloud.js';
 import './presenter.js';
 import './video-frames.js';
@@ -383,6 +388,10 @@ export class ScreenMarker extends LitElement {
     }
   })();
   #cloudName: string | null = cloudNameFromHash();
+  // Signed in to folderfoo: Save, Open and their shortcuts then go to the cloud first.
+  #signedIn = false;
+  // A pending "Save as" dialog opened by #askCloudName.
+  #cloudNameResolver: ((name: string | null) => void) | null = null;
   // The document behind a public link, kept for "Edit a copy".
   #publicDoc: { pages: Page[]; activePageId: string } | null = null;
 
@@ -415,8 +424,14 @@ export class ScreenMarker extends LitElement {
     this.addEventListener('dragover', this.#onDragOver);
     this.addEventListener('drop', this.#onDrop);
     document.addEventListener('folderfoo-file-open', this.#onCloudFileChosen);
+    document.addEventListener('folderfoo-save-as', this.#onSaveAsChosen);
+    document.addEventListener('folderfoo-modal-close', this.#onModalClose);
+    setCurrentCloudFile(this.#cloudName);
     if (publicToken) void this.#openPublicPresentation(publicToken);
-    void mountAccountUi().then(() => this.#loadRecent());
+    void mountAccountUi().then(() => {
+      void this.#loadRecent();
+      void this.#refreshSignedIn();
+    });
     window.addEventListener('folderfoo-auth-change', this.#onAuthChange);
     this.#store.restore().then(async (draft) => {
       if (draft?.fileName && !cloudNameFromHash()) {
@@ -444,6 +459,8 @@ export class ScreenMarker extends LitElement {
     window.removeEventListener('blur', this.#onWindowBlur);
     window.removeEventListener('pagehide', this.#flushDraft);
     document.removeEventListener('folderfoo-file-open', this.#onCloudFileChosen);
+    document.removeEventListener('folderfoo-save-as', this.#onSaveAsChosen);
+    document.removeEventListener('folderfoo-modal-close', this.#onModalClose);
     window.removeEventListener('folderfoo-auth-change', this.#onAuthChange);
     this.#stageObserver.disconnect();
     this.#channel?.ch.close();
@@ -755,11 +772,11 @@ export class ScreenMarker extends LitElement {
       this.#store.paste();
     } else if (key === 's') {
       e.preventDefault();
-      if (e.shiftKey) void this.#saveAsFile();
+      if (e.shiftKey) this.#saveDocumentAs();
       else this.#saveDocument();
     } else if (key === 'o') {
       e.preventDefault();
-      void this.#openFile();
+      this.#openDocument();
     }
   };
 
@@ -921,14 +938,48 @@ export class ScreenMarker extends LitElement {
   };
 
   /**
-   * Cmd/Ctrl+S: a cloud document saves to the cloud; a document bound to a
-   * local file writes that file in place; otherwise asks where to save it.
+   * Save (Cmd/Ctrl+S): a cloud document saves to the cloud; a document bound
+   * to a local file writes that file in place. A new document goes to the
+   * cloud when signed in (asking for a name), else to a file on this computer.
    */
   #saveDocument = () => {
     this.#commitTextEdit();
     if (this.#cloudName) void this.#saveToCloud();
     else if (this.#localFile?.handle) void this.#writeLocalFile(true);
+    else if (this.#signedIn) void this.#saveToCloud();
     else void this.#saveAsFile();
+  };
+
+  /** Save as (Shift+Cmd/Ctrl+S): to the cloud under a new name when signed in, else to a new file. */
+  #saveDocumentAs = () => {
+    if (this.#signedIn) void this.#saveToCloud(true);
+    else void this.#saveAsFile();
+  };
+
+  /** Open (Cmd/Ctrl+O): folderfoo's file browser when signed in, else a file on this computer. */
+  #openDocument = () => {
+    if (this.#signedIn) this.#openCloudPicker();
+    else void this.#openFile();
+  };
+
+  #openCloudPicker = () => {
+    void showFilePicker().catch((err: Error) => this.#flashStatus(`folderfoo unavailable: ${err.message}`));
+  };
+
+  /** The "Local file" menu: every operation on files on this computer, in one place. */
+  #openLocalFileMenu = (e: MouseEvent) => {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const bound = this.#localFile?.handle;
+    this.#openMenu(e, [
+      { label: 'Open file…', run: () => void this.#openFile(), shortcut: this.#signedIn ? '' : '⌘O' },
+      {
+        label: bound ? `Save to ${this.#localFile!.name}` : 'Save to file…',
+        run: () => (bound ? void this.#writeLocalFile(true) : void this.#saveAsFile()),
+      },
+      { label: 'Save to a new file…', run: () => void this.#saveAsFile(), shortcut: this.#signedIn ? '' : '⇧⌘S' },
+    ]);
+    // Drop the menu under the button rather than at the pointer.
+    this.#menu = { ...this.#menu!, x: r.left, y: r.bottom + 4 };
   };
 
   /** Saves the document to a new file on this computer and binds to it. */
@@ -2934,6 +2985,7 @@ export class ScreenMarker extends LitElement {
       this.#lastFileSavedPages = null;
     }
     setCloudNameInHash(name);
+    setCurrentCloudFile(name);
     this.#syncDocInfo();
     this.requestUpdate();
   }
@@ -3034,6 +3086,49 @@ export class ScreenMarker extends LitElement {
   #onAuthChange = () => {
     this.#recent = null;
     void this.#loadRecent();
+    void this.#refreshSignedIn();
+  };
+
+  async #refreshSignedIn(): Promise<void> {
+    if (publicToken) return;
+    this.#signedIn = await isSignedIn();
+    this.requestUpdate();
+  }
+
+  /**
+   * Asks for a cloud name with folderfoo's Save as dialog (name + folder).
+   * Resolves the chosen name, or null when the dialog is dismissed.
+   */
+  #askCloudName(): Promise<string | null> {
+    this.#cloudNameResolver?.(null);
+    const own = this.#cloudName ? splitCloudName(this.#cloudName) : null;
+    const filename = own?.filename ?? draftTitle({ pages: this.#store.pages.value });
+    return new Promise((resolve) => {
+      this.#cloudNameResolver = resolve;
+      showSaveAsDialog({ filename, folderPath: own?.folderPath ?? '' }).catch((err: Error) => {
+        this.#cloudNameResolver = null;
+        this.#flashStatus(`folderfoo unavailable: ${err.message}`);
+        resolve(null);
+      });
+    });
+  }
+
+  /** A name picked in a Save as dialog: ours (#askCloudName) or the account menu's. */
+  #onSaveAsChosen = (e: Event) => {
+    const name = (e as CustomEvent<{ name: string }>).detail?.name;
+    const resolve = this.#cloudNameResolver;
+    this.#cloudNameResolver = null;
+    if (resolve) resolve(name || null);
+    else if (name) void this.#saveToCloud(false, name);
+  };
+
+  #onModalClose = (e: Event) => {
+    if (!this.#cloudNameResolver || (e.target as Element)?.localName !== 'folderfoo-save-as-modal') return;
+    // The dialog fires folderfoo-save-as before it closes, so a resolver still
+    // waiting here means it was dismissed.
+    const resolve = this.#cloudNameResolver;
+    this.#cloudNameResolver = null;
+    resolve(null);
   };
 
   async #loadRecent(): Promise<void> {
@@ -3083,14 +3178,21 @@ export class ScreenMarker extends LitElement {
     }
   }
 
-  /** Saves to the current cloud name (asking for one the first time, or always with `saveAs`). Resolves the name saved under, or null. */
-  async #saveToCloud(saveAs = false): Promise<string | null> {
+  /**
+   * Saves to the current cloud name (asking for one the first time, or always
+   * with `saveAs`), or to `chosen`, a name already picked. Resolves the name
+   * saved under, or null.
+   */
+  async #saveToCloud(saveAs = false, chosen?: string): Promise<string | null> {
     this.#commitTextEdit();
-    let name = saveAs ? null : this.#cloudName;
+    let name = chosen ?? (saveAs ? null : this.#cloudName);
     if (!name) {
-      const typed = window.prompt('Save to folderfoo as:', this.#cloudName ?? `screenmarker-${new Date().toISOString().slice(0, 10)}`);
-      name = typed?.trim().replace(/\.json$/i, '') || null;
+      name = (await this.#askCloudName())?.trim().replace(/\.json$/i, '') || null;
       if (!name) return null;
+    }
+    // A new name that is already taken: replacing it needs a yes.
+    if (name !== this.#cloudName && (await cloudDocumentExists(name))) {
+      if (!window.confirm(`"${name}" already exists in folderfoo. Replace it?`)) return null;
     }
     this.#cloudBusy = true;
     this.requestUpdate();
@@ -3822,13 +3924,15 @@ export class ScreenMarker extends LitElement {
 
     add('open-image', 'Open image file…', () => this.#imageInputRef.value?.click());
     add('video-frames', 'Extract frames from a video (MP4, MOV)…', this.#pickVideo);
-    add('save-file', 'Save document (to its file, or choose one)', () => this.#saveDocument(), '⌘S');
-    add('save-file-as', 'Save document to a new file…', () => void this.#saveAsFile(), '⇧⌘S');
-    add('load-file', 'Open document file…', () => void this.#openFile(), '⌘O');
+    add('save', 'Save document', () => this.#saveDocument(), '⌘S');
+    add('save-as', this.#signedIn ? 'Save document as… (folderfoo)' : 'Save document to a new file…', () => this.#saveDocumentAs(), '⇧⌘S');
+    add('open', this.#signedIn ? 'Open document… (folderfoo)' : 'Open document file…', () => this.#openDocument(), '⌘O');
     add('drafts', 'Drafts (documents kept in this browser)…', this.#openDraftsDialog, '');
-    add('cloud-save', 'Save to folderfoo', () => void this.#saveToCloud(), '');
-    add('cloud-save-as', 'Save to folderfoo as…', () => void this.#saveToCloud(true), '');
-    add('cloud-open', 'Open from folderfoo…', () => void showFilePicker().catch((err: Error) => this.#flashStatus(`folderfoo unavailable: ${err.message}`)), '');
+    add('cloud-save', 'Save to folderfoo', () => void this.#saveToCloud(), '', !this.#signedIn);
+    add('cloud-save-as', 'Save to folderfoo as…', () => void this.#saveToCloud(true), '', !this.#signedIn);
+    add('cloud-open', 'Open from folderfoo…', this.#openCloudPicker, '', !this.#signedIn);
+    add('local-open', 'Local file: Open…', () => void this.#openFile(), '', this.#signedIn);
+    add('local-save-as', 'Local file: Save to a new file…', () => void this.#saveAsFile(), '', this.#signedIn);
     add('new-doc', 'New document', () => this.#newDocument(), '');
 
     add('theme', 'Change color theme', () => this.#cycleTheme(), '');
@@ -4112,7 +4216,7 @@ export class ScreenMarker extends LitElement {
                 ${this.#localFile.handle ? html`<span class="save-state ${this.#fileState}">${this.#fileStateLabel()}</span>` : ''}
               `
             : this.#store.hasContent()
-              ? html`<span class="cloud-name local-draft" title="Kept in this browser as you edit (🗂 Drafts). Save to a file or folderfoo to keep it elsewhere.">Draft saved in this browser</span>`
+              ? html`<span class="cloud-name local-draft" title=${this.#signedIn ? 'Kept in this browser as you edit (🗂 Drafts). Save to keep it in folderfoo.' : 'Kept in this browser as you edit (🗂 Drafts). Save to a file or folderfoo to keep it elsewhere.'}>Draft saved in this browser</span>`
               : ''}
       </div>
 
@@ -4254,18 +4358,23 @@ export class ScreenMarker extends LitElement {
         <div class="group">
           <button @click=${this.#newDocument} title="Start a blank document (the current one stays in Drafts)">＋ New</button>
           <button @click=${this.#openDraftsDialog} title="Documents kept in this browser: reopen or delete">🗂 Drafts</button>
-          <button @click=${this.#openFile} title="Open a document file from this computer (Cmd/Ctrl+O)">📂 Open file…</button>
+          <button @click=${this.#openDocument} title=${this.#signedIn ? 'Open a document from folderfoo (Cmd/Ctrl+O)' : 'Open a document file from this computer (Cmd/Ctrl+O)'}>
+            📂 Open…
+          </button>
           <button
+            ?disabled=${this.#cloudBusy}
             @click=${this.#saveDocument}
             title=${this.#cloudName
               ? `Save to folderfoo as "${this.#cloudName}" (Cmd/Ctrl+S)`
               : this.#localFile?.handle
                 ? `Save to ${this.#localFile.name} (Cmd/Ctrl+S)`
-                : 'Save the document to a file on this computer (Cmd/Ctrl+S)'}
+                : this.#signedIn
+                  ? 'Save to folderfoo (Cmd/Ctrl+S)'
+                  : 'Save the document to a file on this computer (Cmd/Ctrl+S)'}
           >
             💾 Save
           </button>
-          <button @click=${this.#saveAsFile} title="Save to a new file on this computer (Shift+Cmd/Ctrl+S)">Save as…</button>
+          <button @click=${this.#openLocalFileMenu} title="Open or save a document file on this computer">🖫 Local file ▾</button>
         </div>
         <label style="display:inline-flex; align-items:center; cursor:pointer; border:1px solid var(--border); border-radius:6px; padding:6px 10px; font-size:13px;">
           <input ${ref(this.#imageInputRef)} type="file" accept="image/*" style="display:none" @change=${this.#onFilePick} />
@@ -4273,19 +4382,16 @@ export class ScreenMarker extends LitElement {
         </label>
         <button @click=${this.#pickVideo} title="Open a video (MP4, MOV…) and pick frames to add as pages">🎞 Video frames…</button>
         <div class="group">
-          <button @click=${() => void showFilePicker().catch((err: Error) => this.#flashStatus(`folderfoo unavailable: ${err.message}`))} title="Open a document from your folderfoo account">
-            ☁ Open…
-          </button>
-          <button
-            ?disabled=${this.#cloudBusy}
-            @click=${(e: MouseEvent) => void this.#saveToCloud(e.shiftKey)}
-            title=${this.#cloudName ? `Save to folderfoo as "${this.#cloudName}" (Shift+click: save as…)` : 'Save to your folderfoo account'}
-          >
-            ☁ Save
-          </button>
-          <button ?disabled=${noImage || this.#cloudBusy} @click=${this.#sharePresentation} title="Save, then copy a view-only presentation link anyone can open">
-            🔗 Share
-          </button>
+          ${this.#signedIn
+            ? ''
+            : html`<button @click=${this.#openCloudPicker} title="Sign in and open a document from folderfoo">☁ Open…</button>
+                <button
+                  ?disabled=${this.#cloudBusy}
+                  @click=${(e: MouseEvent) => void this.#saveToCloud(e.shiftKey)}
+                  title="Sign in and save to folderfoo"
+                >
+                  ☁ Save
+                </button>`}
           <button ?disabled=${noImage} @click=${() => this.#present()} title="Present all pages as slides">▶ Present</button>
         </div>
         <button class="button-primary" ?disabled=${noImage} @click=${this.#copyImage}>📋 Copy Image</button>
