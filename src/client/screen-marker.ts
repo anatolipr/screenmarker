@@ -30,7 +30,7 @@ import {
   type ImageTransform,
 } from './render.js';
 import { copyImageOnly, copyRegion, downloadImage } from './export.js';
-import { findSecrets, findText, recognizeLines } from './ocr.js';
+import { findSecrets, findText, linesToText, recognizeLines } from './ocr.js';
 import { followAttachments, snapEnds, unsnap } from './attach.js';
 import { diffRegions } from './diff.js';
 import { pagesToMarkdown } from './markdown.js';
@@ -734,6 +734,9 @@ export class ScreenMarker extends LitElement {
     } else if (e.key === ']' || e.key === '[') {
       e.preventDefault();
       this.#store.reorderSelectedShapes(e.key === ']' ? 'front' : 'back');
+    } else if (key === 'c' && e.shiftKey) {
+      e.preventDefault();
+      void this.#copyText();
     } else if (key === 'c') {
       e.preventDefault();
       if (selectedIds.length) {
@@ -2095,6 +2098,66 @@ export class ScreenMarker extends LitElement {
     }
   }
 
+  /**
+   * Copies the text of the page's pictures to the clipboard as plain text,
+   * read with on-device text recognition: only the words inside the selection
+   * box when there is one, else the selected pictures, else every picture on
+   * the page. Words under a blur are left out, so redacted text stays hidden.
+   */
+  #copyText = async (): Promise<void> => {
+    const page = this.#store.activePage;
+    const region = this.#activeRegion();
+    const selected = this.#store.selectedShapes.filter((s) => s.type === 'picture' && s.src);
+    const overlaps = (b: { x: number; y: number; width: number; height: number }, r: Rect) =>
+      b.x < r.x + r.w && b.x + b.width > r.x && b.y < r.y + r.h && b.y + b.height > r.y;
+    const pictures = (region ? page.shapes : selected.length ? selected : page.shapes)
+      .filter((s) => s.type === 'picture' && s.src && (!region || overlaps(shapeBounds(s), region)))
+      // Reading order across pictures: top to bottom, then left to right.
+      .sort((a, b) => shapeBounds(a).y - shapeBounds(b).y || shapeBounds(a).x - shapeBounds(b).x);
+    if (!pictures.length) {
+      this.#flashStatus(region ? 'No picture under the selection' : 'No picture on this page to read');
+      return;
+    }
+    const blurs = page.shapes.filter((s) => s.type === 'blur').map((s) => shapeBounds(s));
+    const inside = (p: Point, b: { x: number; y: number; width: number; height: number }) =>
+      p.x >= b.x && p.x <= b.x + b.width && p.y >= b.y && p.y <= b.y + b.height;
+    this.#flashStatus('Reading text…');
+    const text = (async () => {
+      const parts = await Promise.all(
+        pictures.map(async (p) => {
+          const [lines, img] = await Promise.all([recognizeLines(p.src!), decodePicture(p.src!)]);
+          const b = shapeBounds(p);
+          const sx = b.width / (img.naturalWidth || 1);
+          const sy = b.height / (img.naturalHeight || 1);
+          // A word counts as inside (or blurred) when its center is.
+          return linesToText(lines, (r) => {
+            const c = { x: b.x + (r.x + r.w / 2) * sx, y: b.y + (r.y + r.h / 2) * sy };
+            return (!region || inside(c, { x: region.x, y: region.y, width: region.w, height: region.h })) && !blurs.some((bl) => inside(c, bl));
+          });
+        })
+      );
+      return parts.filter((t) => t).join('\n\n');
+    })();
+    try {
+      // The clipboard gets a promise right away: reading can take seconds (the
+      // first time downloads the recognizer), and Safari refuses a clipboard
+      // write that starts after the click or key press has gone stale.
+      try {
+        await navigator.clipboard.write([
+          new ClipboardItem({ 'text/plain': text.then((t) => new Blob([t], { type: 'text/plain' })) }),
+        ]);
+      } catch {
+        // Browsers without promise support in ClipboardItem: write the finished text.
+        await navigator.clipboard.writeText(await text);
+      }
+      const t = await text;
+      const words = t.split(/\s+/).filter(Boolean).length;
+      this.#flashStatus(words ? `Copied ${words} word${words === 1 ? '' : 's'} of text` : 'No text found');
+    } catch (err) {
+      this.#flashStatus(`Copy text failed: ${(err as Error).message}`);
+    }
+  };
+
   #toggleAutoRedact(): void {
     const on = !this.#store.autoRedact.value;
     this.#store.autoRedact.set(on);
@@ -2680,6 +2743,7 @@ export class ScreenMarker extends LitElement {
         <button class="button-primary" @click=${this.#copyRegion} title="Copy selection, with annotations (Cmd/Ctrl+C)">
           📋 Copy selection
         </button>
+        <button @click=${this.#copyText} title="Copy the text in the selection (Shift+Cmd/Ctrl+C)">🔤 Copy text</button>
         <button @click=${this.#cropRegion} title="Crop the pictures under the selection to it (Enter)">✂ Crop selection</button>
         <button @click=${() => this.#clearRegion()} title="Clear selection (Esc)">✕</button>
       </div>
@@ -3213,6 +3277,7 @@ export class ScreenMarker extends LitElement {
             ]
           : []),
         ...(other?.src ? [{ label: 'Highlight changes vs the other picture', run: () => void this.#highlightChanges(hit, other.src!, 'the other picture') }] : []),
+        ...(pictures.length ? [{ label: 'Copy text', shortcut: '⇧⌘C', run: () => void this.#copyText() }] : []),
         ...(pictures.length ? [{ label: 'Redact secrets', run: () => void this.#redactSecrets(pictures) }] : []),
         ...(pictures.length
           ? [{ label: pictures.length === 1 ? 'Move to a new page' : `Move each to a new page (${pictures.length})`, run: () => this.#movePicturesToNewPages() }]
@@ -3261,6 +3326,7 @@ export class ScreenMarker extends LitElement {
       { label: 'Copy page image', run: () => void this.#copyCurrentPage() },
       { label: 'Copy as Markdown', run: () => void this.#copyAsMarkdown() },
       { label: 'Find text…', shortcut: '⌘F', run: () => this.#openSearch() },
+      { label: 'Copy text', shortcut: '⇧⌘C', disabled: !this.#mainPicture(this.#store.activePage), run: () => void this.#copyText() },
       { label: 'Redact secrets', disabled: !this.#mainPicture(this.#store.activePage), run: () => void this.#redactSecrets() },
       { label: `${this.#store.autoRedact.value ? '✓ ' : ''}Auto-redact new pictures`, run: () => this.#toggleAutoRedact() },
       { label: `${this.#store.snapArrows.value ? '✓ ' : ''}Snap arrows to text and pictures`, run: this.#toggleSnapArrows },
@@ -3704,6 +3770,7 @@ export class ScreenMarker extends LitElement {
     add('share', 'Share presentation link', () => void this.#sharePresentation(), '', hasImage);
 
     add('find', 'Find text in image', () => this.#openSearch(), '⌘F', hasImage);
+    add('copy-text', this.#activeRegion() ? 'Copy text in selection' : 'Copy text from image', () => void this.#copyText(), '⇧⌘C', !!this.#mainPicture(page));
     add('redact', 'Redact secrets (blur emails, keys, tokens)', () => void this.#redactSecrets(), '', !!this.#mainPicture(page));
     add('snap', store.snapArrows.value ? 'Snap arrows to text and pictures: turn off' : 'Snap arrows to text and pictures: turn on', this.#toggleSnapArrows);
     add(

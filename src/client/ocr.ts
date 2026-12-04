@@ -117,3 +117,20 @@ export function findText(lines: OcrLine[], query: string): Rect[] {
   }
   return hits;
 }
+
+/**
+ * The recognized text, one output line per recognized line, keeping only the
+ * words `keep` accepts (by their box in the image's pixels). Lines left with
+ * no words are dropped.
+ */
+export function linesToText(lines: OcrLine[], keep: (box: Rect) => boolean = () => true): string {
+  return lines
+    .map((words) =>
+      words
+        .filter((w) => keep(w.box))
+        .map((w) => w.text)
+        .join(' ')
+    )
+    .filter((line) => line)
+    .join('\n');
+}
