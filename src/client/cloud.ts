@@ -153,6 +153,16 @@ export function splitCloudName(name: string): { folderPath: string; filename: st
   return { folderPath: '', filename: parts[parts.length - 1]! };
 }
 
+/**
+ * Adds folderfoo's shared file tools (list/read/write files, folders,
+ * sharing, public links) to the page's js-bridge tool bus. Call after the
+ * bus is loaded; the module registers itself only when it finds the bus.
+ */
+export async function loadSharedMcpTools(): Promise<void> {
+  await authGuard();
+  await importElement('folderfoo-mcp-tools.js');
+}
+
 /** Opens folderfoo's file browser. Picking a file fires `folderfoo-file-open` on document. */
 export async function showFilePicker(): Promise<void> {
   await authGuard();

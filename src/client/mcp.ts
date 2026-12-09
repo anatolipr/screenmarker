@@ -4,6 +4,7 @@ import type { AnnotatorStore } from './store.js';
 import { makeId } from './store.js';
 import { flattenPage, shapeBounds } from './render.js';
 import { listDrafts } from './persistence.js';
+import { loadSharedMcpTools } from './cloud.js';
 import type { Page, Shape, ShapeType } from './types.js';
 
 /**
@@ -30,6 +31,14 @@ export interface McpHost {
   addPage(): Promise<void>;
   openDraft(id: string): Promise<void>;
   newDocument(): void;
+  /** The open document's cloud name, or null when it isn't saved to the cloud. */
+  cloudName(): string | null;
+  /** Saves to the cloud (under `name` when given); rejects with the reason. Resolves the name saved under. */
+  saveToCloud(name: string | undefined, replace: boolean): Promise<string>;
+  /** Opens a cloud document; rejects when it can't. */
+  openCloudDocument(name: string): Promise<void>;
+  /** A view-only presentation link to the saved document (its live link when it has one). */
+  presentationLink(): Promise<{ url: string; expiresAt: string }>;
 }
 
 const ANNOTATION_TYPES: ShapeType[] = ['rect', 'ellipse', 'arrow', 'line', 'text', 'tag', 'step', 'pen', 'highlight', 'blur', 'magnifier'];
@@ -293,6 +302,38 @@ function tools(host: McpHost) {
       },
     },
     {
+      name: 'save_to_cloud',
+      description:
+        'Saves the open document to the signed-in user\'s cloud storage. Without name: saves under its current cloud name. ' +
+        'With name: saves a copy under that name and opens it (Save as); "folder:name" or "a/b:name" saves into a folder. ' +
+        'Later edits then autosave there.',
+      params: {
+        name: { type: 'string', optional: true, description: 'Cloud name to save as (optional; required when the document has no cloud name yet)' },
+        replace: { type: 'boolean', optional: true, description: 'Overwrite an existing document with that name (optional, default false)' },
+      },
+      fn: async ({ name, replace }: { name?: string; replace?: boolean }) => {
+        const saved = await host.saveToCloud(name || undefined, !!replace);
+        return { saved, ...get(host) };
+      },
+    },
+    {
+      name: 'open_cloud_document',
+      description: 'Opens a document from the signed-in user\'s cloud storage by name (as the list_files tool gives it). The current document stays in the drafts.',
+      params: { name: { type: 'string', description: 'Cloud document name' } },
+      fn: async ({ name }: { name: string }) => {
+        await host.openCloudDocument(name);
+        return get(host);
+      },
+    },
+    {
+      name: 'get_presentation_link',
+      description:
+        'A view-only link to the saved document that anyone can open without an account; it opens as full-screen slides. ' +
+        'Reuses the document\'s live link when it has one. The document must be saved to the cloud first (save_to_cloud).',
+      params: {},
+      fn: async () => host.presentationLink(),
+    },
+    {
       name: 'new_document',
       description: 'Starts a blank document (the current one stays in the drafts).',
       params: {},
@@ -305,7 +346,7 @@ function tools(host: McpHost) {
 }
 
 function get(host: McpHost) {
-  return { name: host.documentName(), pages: host.store.pages.value.length };
+  return { name: host.documentName(), cloud: host.cloudName() ?? undefined, pages: host.store.pages.value.length };
 }
 
 let connector: ReturnType<typeof connectMcpBridge> | null = null;
@@ -318,6 +359,10 @@ export function setUpMcp(host: McpHost): void {
     appName: 'screenmarker',
     beforeConnect: async () => {
       await registerProvider('screenmarker', tools(host));
+      // Files, folders, sharing and public links in the user's cloud storage.
+      await loadSharedMcpTools().catch(() => {
+        // folderfoo unreachable: the document tools still work
+      });
     },
     onStateChange: (state, channel) => {
       $mcpState.set(state);

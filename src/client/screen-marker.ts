@@ -519,6 +519,50 @@ export class ScreenMarker extends LitElement {
       },
       openDraft: (id) => this.#openDraft(id),
       newDocument: () => this.#newDocument(),
+      deletePage: async (id) => {
+        this.#commitTextEdit();
+        this.#clearRegion();
+        this.#store.closePage(id);
+        await this.updateComplete;
+        await this.#redraw();
+        await this.#restoreView();
+      },
+      duplicatePage: async (id) => {
+        this.#duplicatePage(id);
+        await this.updateComplete;
+        await this.#redraw();
+        await this.#restoreView();
+      },
+      redraw: async () => {
+        await this.updateComplete;
+        await this.#redraw();
+      },
+      present: async (id) => {
+        await this.#present(id);
+        if (!this.#presenting) throw new Error(this.#statusMsg || 'Nothing to present: every page is empty.');
+      },
+      stopPresenting: () => this.#closePresenter(),
+      cloudName: () => this.#cloudName,
+      saveToCloud: async (name, replace) => {
+        if (!(await isSignedIn())) throw new Error('Not signed in: ask the user to sign in (avatar, top right).');
+        const target = name ?? this.#cloudName;
+        if (!target) throw new Error('The document has no cloud name yet: pass name.');
+        if (target !== this.#cloudName && !replace && (await cloudDocumentExists(target))) {
+          throw new Error(`"${target}" already exists: pass replace: true to overwrite it.`);
+        }
+        const saved = await this.#saveToCloud(false, target, { confirmReplace: false });
+        if (!saved) throw new Error(`Save failed: ${this.#statusMsg || 'see the editor'}`);
+        return saved;
+      },
+      openCloudDocument: async (name) => {
+        if (!(await isSignedIn())) throw new Error('Not signed in: ask the user to sign in (avatar, top right).');
+        await this.#openCloudDocument(name, { confirmReplace: false });
+        if (this.#cloudName !== name) throw new Error(this.#statusMsg || `Could not open "${name}"`);
+      },
+      presentationLink: async () => {
+        if (!this.#cloudName) throw new Error('Save the document to the cloud first (save_to_cloud).');
+        return createPresentationLink(this.#cloudName);
+      },
     });
   }
 
@@ -3183,7 +3227,7 @@ export class ScreenMarker extends LitElement {
    * with `saveAs`), or to `chosen`, a name already picked. Resolves the name
    * saved under, or null.
    */
-  async #saveToCloud(saveAs = false, chosen?: string): Promise<string | null> {
+  async #saveToCloud(saveAs = false, chosen?: string, { confirmReplace = true } = {}): Promise<string | null> {
     this.#commitTextEdit();
     let name = chosen ?? (saveAs ? null : this.#cloudName);
     if (!name) {
@@ -3191,7 +3235,7 @@ export class ScreenMarker extends LitElement {
       if (!name) return null;
     }
     // A new name that is already taken: replacing it needs a yes.
-    if (name !== this.#cloudName && (await cloudDocumentExists(name))) {
+    if (confirmReplace && name !== this.#cloudName && (await cloudDocumentExists(name))) {
       if (!window.confirm(`"${name}" already exists in folderfoo. Replace it?`)) return null;
     }
     this.#cloudBusy = true;
