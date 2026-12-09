@@ -14,9 +14,8 @@ import type { Page, Shape, ShapeType } from './types.js';
  * `screenmarker__<tool>`. Edits go through the normal store, so they show
  * up live, autosave, and can be undone.
  *
- * The site is public, so it never probes localhost for every visitor: it
- * connects on load only when served from localhost (npx screenmarker) or
- * after the user connected once with the 🔌 MCP button.
+ * It tries to connect on every load: when no js-bridge-mcp answers on
+ * localhost, the button stays ⚪ and a click retries.
  */
 
 export type McpState = 'disconnected' | 'connecting' | 'connected';
@@ -31,6 +30,15 @@ export interface McpHost {
   addPage(): Promise<void>;
   openDraft(id: string): Promise<void>;
   newDocument(): void;
+  /** Deletes a page (the last one becomes a blank page). Undoable. */
+  deletePage(id: string): Promise<void>;
+  /** Inserts a copy of a page after it and opens the copy. Undoable. */
+  duplicatePage(id: string): Promise<void>;
+  /** Repaints the open page after the tools changed it outside the usual input paths. */
+  redraw(): Promise<void>;
+  /** Opens the full-screen slideshow, from page `id` or the open page. */
+  present(id?: string): Promise<void>;
+  stopPresenting(): void;
   /** The open document's cloud name, or null when it isn't saved to the cloud. */
   cloudName(): string | null;
   /** Saves to the cloud (under `name` when given); rejects with the reason. Resolves the name saved under. */
@@ -130,6 +138,51 @@ async function pageImage(page: Page, maxSide: number): Promise<{ data: string; m
   ctx.drawImage(canvas, 0, 0, out.width, out.height);
   const url = out.toDataURL('image/png');
   return { data: url.slice(url.indexOf(',') + 1), mimeType: 'image/png', width: canvas.width, height: canvas.height, origin };
+}
+
+/** Reads an image given as a URL (http(s) or data:) or as base64 bytes, into a data URL and its natural size. */
+async function loadImage(url: string | undefined, data: string | undefined, mimeType: string | undefined): Promise<{ src: string; width: number; height: number }> {
+  let src: string;
+  if (data) {
+    const clean = data.replace(/^data:[^,]*,/, '').replace(/\s+/g, '');
+    src = `data:${mimeType || 'image/png'};base64,${clean}`;
+  } else if (url?.startsWith('data:')) {
+    src = url;
+  } else if (url && /^https?:\/\//.test(url)) {
+    let blob: Blob;
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      blob = await res.blob();
+    } catch (err) {
+      throw new Error(`could not download ${url} (${(err as Error).message}); the site may block cross-origin requests: pass the image as base64 in data instead`);
+    }
+    src = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = () => reject(new Error('could not read the downloaded image'));
+      reader.readAsDataURL(blob);
+    });
+  } else {
+    throw new Error('pass url (http(s) or data:) or data (base64)');
+  }
+  const img = new Image();
+  img.src = src;
+  try {
+    await img.decode();
+  } catch {
+    throw new Error('that is not an image the browser can read (PNG, JPEG, GIF, WebP, SVG)');
+  }
+  return { src, width: img.naturalWidth, height: img.naturalHeight };
+}
+
+/** Where page number `position` (1-based) puts a page: clamps to the document. */
+function moveToPosition(host: McpHost, id: string, position: number): void {
+  const store = host.store;
+  const others = store.pages.value.filter((p) => p.id !== id);
+  const index = Math.max(0, Math.min(others.length, Math.round(position) - 1));
+  if (index >= others.length) store.reorderPageToEnd(id);
+  else store.reorderPage(id, others[index]!.id);
 }
 
 const PAGE = { type: 'number', optional: true, description: 'Page number (1-based); default: the open page' } as const;
@@ -234,7 +287,7 @@ function tools(host: McpHost) {
     },
     {
       name: 'delete_shapes',
-      description: 'Deletes shapes by id (opens the page). Pictures are shapes too. One undo step.',
+      description: 'Deletes shapes by id (opens the page). Pictures (images) are shapes too: this removes them. One undo step.',
       params: { page: PAGE, ids: { type: 'array', items: { type: 'string' } } },
       annotations: { destructiveHint: true },
       fn: async ({ page, ids }: { page?: number; ids: string[] }) => {
@@ -259,12 +312,134 @@ function tools(host: McpHost) {
     },
     {
       name: 'add_page',
-      description: 'Adds a blank page (a slide for text and shapes) at the end and opens it. Returns its number.',
-      params: { title: { type: 'string', optional: true } },
-      fn: async ({ title }: { title?: string }) => {
+      description:
+        'Adds a blank page (a slide) and opens it; at the end unless position is given. Returns its number. ' +
+        'A slide shows the area its content covers, so for same-size slides start each with a background: ' +
+        'a filled rect from (0,0) to (1920,1080) (add_shapes), then put text, shapes and images inside it.',
+      params: {
+        title: { type: 'string', optional: true },
+        notes: { type: 'string', optional: true, description: 'Speaker notes' },
+        position: { type: 'number', optional: true, description: 'Page number the new page gets (1 = first); default: last' },
+      },
+      fn: async ({ title, notes, position }: { title?: string; notes?: string; position?: number }) => {
         await host.addPage();
-        if (title) store.updatePageMeta(store.activePageId.value, { title });
-        return { page: pageNumber(host, store.activePageId.value) };
+        const id = store.activePageId.value;
+        if (title || notes) store.updatePageMeta(id, { ...(title ? { title } : {}), ...(notes ? { notes } : {}) });
+        if (typeof position === 'number') moveToPosition(host, id, position);
+        return { page: pageNumber(host, id), pages: store.pages.value.length };
+      },
+    },
+    {
+      name: 'delete_page',
+      description: 'Deletes a page with everything on it (deleting the only page leaves one blank page). Undoable by the user.',
+      params: { page: { type: 'number', description: 'Page number (1-based)' } },
+      annotations: { destructiveHint: true },
+      fn: async ({ page }: { page: number }) => {
+        const p = pageAt(host, page);
+        await host.deletePage(p.id);
+        return { pages: store.pages.value.length, openPage: pageNumber(host, store.activePageId.value) };
+      },
+    },
+    {
+      name: 'duplicate_page',
+      description: 'Copies a page (images, shapes, title, notes) right after it and opens the copy. Returns the copy\'s number.',
+      params: { page: PAGE },
+      fn: async ({ page }: { page?: number }) => {
+        const p = pageAt(host, page);
+        await host.duplicatePage(p.id);
+        return { page: pageNumber(host, store.activePageId.value), pages: store.pages.value.length };
+      },
+    },
+    {
+      name: 'move_page',
+      description: 'Moves a page to another position in the document (reorders the slides).',
+      params: {
+        page: { type: 'number', description: 'Page number to move (1-based)' },
+        to: { type: 'number', description: 'Page number it gets (1 = first)' },
+      },
+      fn: ({ page, to }: { page: number; to: number }) => {
+        const p = pageAt(host, page);
+        moveToPosition(host, p.id, to);
+        return { page: pageNumber(host, p.id), order: store.pages.value.map((x, i) => `${i + 1}: ${x.title || '(untitled)'}`) };
+      },
+    },
+    {
+      name: 'set_reveal',
+      description: 'While presenting, show a page\'s tags and step markers one per click (in the order added) instead of all at once.',
+      params: { page: PAGE, reveal: { type: 'boolean' } },
+      fn: ({ page, reveal }: { page?: number; reveal: boolean }) => {
+        const p = pageAt(host, page);
+        store.updatePageMeta(p.id, { reveal: !!reveal });
+        return 'ok';
+      },
+    },
+    {
+      name: 'add_image',
+      description:
+        'Puts an image on a page (opens it) as a picture shape: a screenshot, photo, logo or diagram. ' +
+        'Give url (http(s), or a data: URL) or data (base64 bytes) with mimeType. ' +
+        'Placement in page pixels: x, y = top-left (default 0, 0); width and/or height scale it (one alone keeps the aspect ratio; default: natural size). ' +
+        'newPage: true adds a new page for it first (a screenshot slide). Returns the shape id and its box; move, resize or remove it with update_shapes (points) / delete_shapes.',
+      params: {
+        page: PAGE,
+        url: { type: 'string', optional: true, description: 'Image URL: https://… (the site must allow cross-origin downloads) or data:image/…;base64,…' },
+        data: { type: 'string', optional: true, description: 'Base64 image bytes (instead of url)' },
+        mimeType: { type: 'string', optional: true, description: 'With data: image/png (default), image/jpeg, image/webp, image/gif, image/svg+xml' },
+        x: { type: 'number', optional: true },
+        y: { type: 'number', optional: true },
+        width: { type: 'number', optional: true },
+        height: { type: 'number', optional: true },
+        newPage: { type: 'boolean', optional: true },
+        title: { type: 'string', optional: true, description: 'With newPage: the new page\'s title' },
+      },
+      fn: async (a: { page?: number; url?: string; data?: string; mimeType?: string; x?: number; y?: number; width?: number; height?: number; newPage?: boolean; title?: string }) => {
+        const img = await loadImage(a.url, a.data, a.mimeType);
+        if (a.newPage) {
+          await host.addPage();
+          if (a.title) store.updatePageMeta(store.activePageId.value, { title: a.title });
+        } else {
+          await openPage(host, a.page);
+        }
+        let w = img.width;
+        let h = img.height;
+        if (typeof a.width === 'number' && typeof a.height === 'number') [w, h] = [a.width, a.height];
+        else if (typeof a.width === 'number') [w, h] = [a.width, (img.height * a.width) / img.width];
+        else if (typeof a.height === 'number') [w, h] = [(img.width * a.height) / img.height, a.height];
+        if (!(w > 0 && h > 0)) throw new Error('width and height must be positive');
+        const x = Math.round(a.x ?? 0);
+        const y = Math.round(a.y ?? 0);
+        const shape: Shape = {
+          id: makeId(),
+          type: 'picture',
+          color: store.activeColor.value,
+          lineWidth: 0,
+          points: [
+            { x, y },
+            { x: Math.round(x + w), y: Math.round(y + h) },
+          ],
+          src: img.src,
+        };
+        store.addShapes([shape]);
+        await host.redraw();
+        return { page: pageNumber(host, store.activePageId.value), id: shape.id, x, y, width: Math.round(w), height: Math.round(h), natural: `${img.width}×${img.height}` };
+      },
+    },
+    {
+      name: 'present',
+      description: 'Starts the full-screen slideshow in the editor (empty pages are skipped), from the given page or the open one. The user moves through it with the arrow keys.',
+      params: { page: PAGE },
+      fn: async ({ page }: { page?: number }) => {
+        await host.present(page === undefined ? undefined : pageAt(host, page).id);
+        return 'presenting';
+      },
+    },
+    {
+      name: 'stop_presenting',
+      description: 'Closes the slideshow and returns to the editor.',
+      params: {},
+      fn: () => {
+        host.stopPresenting();
+        return 'ok';
       },
     },
     {
@@ -351,9 +526,7 @@ function get(host: McpHost) {
 
 let connector: ReturnType<typeof connectMcpBridge> | null = null;
 
-const CHANNEL_KEY = 'screenmarker_mcp_channel';
-
-/** Sets up the tools and the connection; connects now when that can't surprise anyone (see the module comment). */
+/** Sets up the tools and connects (see the module comment). */
 export function setUpMcp(host: McpHost): void {
   connector = connectMcpBridge({
     appName: 'screenmarker',
@@ -369,14 +542,7 @@ export function setUpMcp(host: McpHost): void {
       $mcpChannel.set(channel);
     },
   });
-  const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
-  let connectedBefore = false;
-  try {
-    connectedBefore = !!localStorage.getItem(CHANNEL_KEY);
-  } catch {
-    // storage blocked: only connect on click
-  }
-  if (local || connectedBefore) void connector.init();
+  void connector.init();
 }
 
 /** The 🔌 MCP button: connect, or (when connected) rename the connection. */
